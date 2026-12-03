@@ -1,0 +1,625 @@
+// AI-Powered Clinical Trial Management & Patient Engagement Platform
+// Prisma schema — Phase 1
+//
+// Note on "Role": rather than a separate Role table, RBAC is modeled as a
+// fixed UserRole enum (ADMIN / TRIAL_MANAGER / INVESTIGATOR / PATIENT) per
+// spec section 9. This keeps authorization checks simple and type-safe;
+// revisit as a full permissions table only if custom/dynamic roles are
+// ever required beyond the four defined here.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  ADMIN
+  TRIAL_MANAGER
+  INVESTIGATOR
+  PATIENT
+}
+
+enum TrialPhase {
+  PHASE_1
+  PHASE_2
+  PHASE_3
+  PHASE_4
+}
+
+enum TrialStatus {
+  PLANNED
+  ACTIVE
+  PAUSED
+  COMPLETED
+  ARCHIVED
+}
+
+enum SiteStatus {
+  ACTIVE
+  INACTIVE
+  PENDING_ACTIVATION
+}
+
+enum EnrollmentStatus {
+  ENROLLED
+  WITHDRAWN
+  COMPLETED
+}
+
+enum VisitStatus {
+  SCHEDULED
+  IN_PROGRESS
+  COMPLETED
+  MISSED
+  CANCELLED
+}
+
+enum ECRFFieldType {
+  TEXT
+  NUMBER
+  DATE
+  BOOLEAN
+  SELECT
+}
+
+enum ECRFSubmissionStatus {
+  DRAFT
+  SUBMITTED
+  REVIEWED
+}
+
+enum ConsentStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  SIGNED
+  WITHDRAWN
+}
+
+enum QuestionType {
+  MULTIPLE_CHOICE
+  YES_NO
+  RATING_SCALE
+  TEXT
+  NUMERIC
+}
+
+enum AssignmentStatus {
+  PENDING
+  COMPLETED
+  OVERDUE
+}
+
+enum ReminderType {
+  VISIT
+  QUESTIONNAIRE
+  ECRF
+  DOCUMENT
+  TRIAL_TASK
+}
+
+enum ReminderStatus {
+  PENDING
+  SENT
+  DISMISSED
+}
+
+enum NotificationStatus {
+  UNREAD
+  READ
+  DISMISSED
+}
+
+enum DocumentCategory {
+  PROTOCOL
+  CONSENT
+  SITE_DOCUMENTS
+  INVESTIGATOR_DOCUMENTS
+  TRAINING
+  REPORTS
+  OTHER
+}
+
+enum DocumentStatus {
+  DRAFT
+  PENDING_REVIEW
+  APPROVED
+  ARCHIVED
+}
+
+enum AuditAction {
+  LOGIN
+  LOGOUT
+  CREATE
+  UPDATE
+  DELETE
+  VIEW
+  SUBMIT
+  APPROVE
+  UPLOAD
+  DOWNLOAD
+}
+
+enum AIRequestType {
+  DOCUMENT_SUMMARY
+  MISSING_DATA
+  ANALYTICS_QUERY
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Identity
+// ─────────────────────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  firstName    String
+  lastName     String
+  role         UserRole
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  investigatorProfile Investigator?
+  patientProfile      Patient?
+  trialsManaged       Trial[]              @relation("TrialManager")
+  documentsUploaded   Document[]           @relation("DocumentUploader")
+  documentVersions    DocumentVersion[]    @relation("DocumentVersionUploader")
+  reviewedSubmissions ECRFSubmission[]     @relation("ECRFReviewer")
+  reminders           Reminder[]
+  notifications       Notification[]
+  auditLogs           AuditLog[]
+  aiRequests          AIRequest[]
+
+  @@index([role])
+  @@map("users")
+}
+
+model Investigator {
+  id             String   @id @default(cuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  licenseNumber  String?
+  department     String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  sites         Site[]
+  trialPatients TrialPatient[]
+
+  @@map("investigators")
+}
+
+model Patient {
+  id            String   @id @default(cuid())
+  participantId String   @unique // generated, e.g. P-1001 — never expose raw PII here
+  userId        String   @unique
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  trialEnrollments TrialPatient[]
+
+  @@map("patients")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Trials, sites, enrollment
+// ─────────────────────────────────────────────────────────────────────────
+
+model Trial {
+  id          String      @id @default(cuid())
+  trialCode   String      @unique // e.g. CT-001
+  name        String
+  description String?
+  sponsor     String
+  phase       TrialPhase
+  status      TrialStatus @default(PLANNED)
+  startDate   DateTime?
+  endDate     DateTime?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  trialManagerId String?
+  trialManager   User?   @relation("TrialManager", fields: [trialManagerId], references: [id])
+
+  sites            Site[]
+  patients         TrialPatient[]
+  ecrfTemplates    ECRFTemplate[]
+  questionnaires   Questionnaire[]
+  documents        Document[]
+
+  @@index([status])
+  @@map("trials")
+}
+
+model Site {
+  id       String     @id @default(cuid())
+  siteCode String     @unique // e.g. BLR-001
+  name     String
+  location String
+  status   SiteStatus @default(PENDING_ACTIVATION)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  trialId String
+  trial   Trial  @relation(fields: [trialId], references: [id], onDelete: Cascade)
+
+  investigatorId String?
+  investigator   Investigator? @relation(fields: [investigatorId], references: [id])
+
+  trialPatients TrialPatient[]
+  documents     Document[]
+
+  @@index([trialId])
+  @@map("sites")
+}
+
+// Join entity: a patient's enrollment in a specific trial, at a specific
+// site, under a specific investigator.
+model TrialPatient {
+  id             String           @id @default(cuid())
+  trialId        String
+  trial          Trial            @relation(fields: [trialId], references: [id], onDelete: Cascade)
+  patientId      String
+  patient        Patient          @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  siteId         String
+  site           Site             @relation(fields: [siteId], references: [id])
+  investigatorId String
+  investigator   Investigator     @relation(fields: [investigatorId], references: [id])
+  status         EnrollmentStatus @default(ENROLLED)
+  enrolledAt     DateTime         @default(now())
+  withdrawnAt    DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  visits                  Visit[]
+  consent                 Consent?
+  ecrfSubmissions         ECRFSubmission[]
+  questionnaireAssignments QuestionnaireAssignment[]
+
+  @@unique([trialId, patientId])
+  @@index([siteId])
+  @@index([investigatorId])
+  @@map("trial_patients")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Visits
+// ─────────────────────────────────────────────────────────────────────────
+
+model Visit {
+  id             String      @id @default(cuid())
+  trialPatientId String
+  trialPatient   TrialPatient @relation(fields: [trialPatientId], references: [id], onDelete: Cascade)
+  name           String // e.g. "Visit 1 — Baseline"
+  scheduledDate  DateTime
+  actualDate     DateTime?
+  status         VisitStatus @default(SCHEDULED)
+  notes          String?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  ecrfSubmissions          ECRFSubmission[]
+  questionnaireAssignments QuestionnaireAssignment[]
+
+  @@index([trialPatientId])
+  @@index([status])
+  @@map("visits")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// eCRF
+// ─────────────────────────────────────────────────────────────────────────
+
+model ECRFTemplate {
+  id          String   @id @default(cuid())
+  trialId     String
+  trial       Trial    @relation(fields: [trialId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  fields      ECRFField[]
+  submissions ECRFSubmission[]
+
+  @@index([trialId])
+  @@map("ecrf_templates")
+}
+
+model ECRFField {
+  id         String        @id @default(cuid())
+  templateId String
+  template   ECRFTemplate  @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  label      String // e.g. "Blood Pressure", "Heart Rate"
+  fieldType  ECRFFieldType
+  required   Boolean       @default(false)
+  order      Int           @default(0)
+
+  responses ECRFResponse[]
+
+  @@index([templateId])
+  @@map("ecrf_fields")
+}
+
+model ECRFSubmission {
+  id         String               @id @default(cuid())
+  templateId String
+  template   ECRFTemplate         @relation(fields: [templateId], references: [id])
+  visitId    String
+  visit      Visit                @relation(fields: [visitId], references: [id], onDelete: Cascade)
+  trialPatientId String
+  trialPatient   TrialPatient     @relation(fields: [trialPatientId], references: [id], onDelete: Cascade)
+  status     ECRFSubmissionStatus @default(DRAFT)
+  submittedAt DateTime?
+  reviewedAt  DateTime?
+  reviewedById String?
+  reviewedBy   User?              @relation("ECRFReviewer", fields: [reviewedById], references: [id])
+  createdAt  DateTime             @default(now())
+  updatedAt  DateTime             @updatedAt
+
+  responses ECRFResponse[]
+
+  @@index([visitId])
+  @@index([trialPatientId])
+  @@map("ecrf_submissions")
+}
+
+model ECRFResponse {
+  id           String         @id @default(cuid())
+  submissionId String
+  submission   ECRFSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  fieldId      String
+  field        ECRFField      @relation(fields: [fieldId], references: [id])
+  value        String?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  @@unique([submissionId, fieldId])
+  @@map("ecrf_responses")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// eConsent
+// ─────────────────────────────────────────────────────────────────────────
+
+model Consent {
+  id                String        @id @default(cuid())
+  trialPatientId    String        @unique
+  trialPatient      TrialPatient  @relation(fields: [trialPatientId], references: [id], onDelete: Cascade)
+  documentVersion   String
+  status            ConsentStatus @default(NOT_STARTED)
+  understandingScore Int?
+  consentedAt       DateTime?
+  withdrawnAt       DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  @@map("consents")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Questionnaires / eCOA
+// ─────────────────────────────────────────────────────────────────────────
+
+model Questionnaire {
+  id          String   @id @default(cuid())
+  trialId     String?
+  trial       Trial?   @relation(fields: [trialId], references: [id])
+  title       String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  questions   Question[]
+  assignments QuestionnaireAssignment[]
+
+  @@index([trialId])
+  @@map("questionnaires")
+}
+
+model Question {
+  id              String       @id @default(cuid())
+  questionnaireId String
+  questionnaire   Questionnaire @relation(fields: [questionnaireId], references: [id], onDelete: Cascade)
+  text            String
+  type            QuestionType
+  order           Int          @default(0)
+
+  options   QuestionOption[]
+  responses PatientResponse[]
+
+  @@index([questionnaireId])
+  @@map("questions")
+}
+
+model QuestionOption {
+  id         String   @id @default(cuid())
+  questionId String
+  question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  label      String
+  value      String
+  order      Int      @default(0)
+
+  patientResponses PatientResponse[]
+
+  @@index([questionId])
+  @@map("question_options")
+}
+
+model QuestionnaireAssignment {
+  id              String            @id @default(cuid())
+  questionnaireId String
+  questionnaire   Questionnaire     @relation(fields: [questionnaireId], references: [id], onDelete: Cascade)
+  trialPatientId  String
+  trialPatient    TrialPatient      @relation(fields: [trialPatientId], references: [id], onDelete: Cascade)
+  visitId         String?
+  visit           Visit?            @relation(fields: [visitId], references: [id])
+  status          AssignmentStatus  @default(PENDING)
+  dueDate         DateTime?
+  assignedAt      DateTime          @default(now())
+  completedAt     DateTime?
+
+  responses PatientResponse[]
+
+  @@index([trialPatientId])
+  @@index([status])
+  @@map("questionnaire_assignments")
+}
+
+model PatientResponse {
+  id              String                  @id @default(cuid())
+  assignmentId    String
+  assignment      QuestionnaireAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  questionId      String
+  question        Question                @relation(fields: [questionId], references: [id])
+  selectedOptionId String?
+  selectedOption   QuestionOption?        @relation(fields: [selectedOptionId], references: [id])
+  answerText      String?
+  answerNumeric    Float?
+  createdAt       DateTime                @default(now())
+
+  @@unique([assignmentId, questionId])
+  @@map("patient_responses")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Reminders & notifications
+// ─────────────────────────────────────────────────────────────────────────
+
+model Reminder {
+  id                String         @id @default(cuid())
+  userId            String
+  user              User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type              ReminderType
+  title             String
+  message           String
+  status            ReminderStatus @default(PENDING)
+  dueDate           DateTime?
+  relatedEntityType String?
+  relatedEntityId   String?
+  createdAt         DateTime       @default(now())
+
+  @@index([userId, status])
+  @@map("reminders")
+}
+
+model Notification {
+  id        String              @id @default(cuid())
+  userId    String
+  user      User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  message   String
+  status    NotificationStatus  @default(UNREAD)
+  createdAt DateTime            @default(now())
+
+  @@index([userId, status])
+  @@map("notifications")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Documents
+// ─────────────────────────────────────────────────────────────────────────
+
+model Document {
+  id               String           @id @default(cuid())
+  trialId          String?
+  trial            Trial?           @relation(fields: [trialId], references: [id])
+  siteId           String?
+  site             Site?            @relation(fields: [siteId], references: [id])
+  title            String
+  category         DocumentCategory
+  status           DocumentStatus   @default(DRAFT)
+  uploadedById     String
+  uploadedBy       User             @relation("DocumentUploader", fields: [uploadedById], references: [id])
+  currentVersionId String?          @unique
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  versions       DocumentVersion[] @relation("DocumentVersions")
+  currentVersion DocumentVersion?  @relation("CurrentVersion", fields: [currentVersionId], references: [id])
+
+  @@index([trialId])
+  @@index([category])
+  @@map("documents")
+}
+
+model DocumentVersion {
+  id           String   @id @default(cuid())
+  documentId   String
+  document     Document @relation("DocumentVersions", fields: [documentId], references: [id], onDelete: Cascade)
+  versionNumber Int
+  storageKey   String // abstraction over local dev storage vs. future cloud object storage
+  fileName     String
+  mimeType     String
+  fileSizeBytes Int
+  uploadedById String
+  uploadedBy   User     @relation("DocumentVersionUploader", fields: [uploadedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  currentForDocument Document? @relation("CurrentVersion")
+
+  @@unique([documentId, versionNumber])
+  @@map("document_versions")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Audit trail
+// ─────────────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id         String      @id @default(cuid())
+  userId     String?
+  user       User?       @relation(fields: [userId], references: [id])
+  action     AuditAction
+  entityType String
+  entityId   String?
+  metadata   Json?
+  ipAddress  String?
+  createdAt  DateTime    @default(now())
+
+  @@index([userId])
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// AI service layer
+// ─────────────────────────────────────────────────────────────────────────
+
+model AIRequest {
+  id                String        @id @default(cuid())
+  userId            String
+  user              User          @relation(fields: [userId], references: [id])
+  type              AIRequestType
+  input             Json // prompt/query params — controlled backend function args, never raw SQL
+  relatedEntityType String?
+  relatedEntityId   String?
+  createdAt         DateTime      @default(now())
+
+  response AIResponse?
+
+  @@index([userId])
+  @@index([type])
+  @@map("ai_requests")
+}
+
+model AIResponse {
+  id        String    @id @default(cuid())
+  requestId String    @unique
+  request   AIRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  output    Json
+  model     String?
+  createdAt DateTime  @default(now())
+
+  @@map("ai_responses")
+}

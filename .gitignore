@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# Build output
+dist/
+build/
+frontend/dist/
+backend/dist/
+
+# Prisma
+backend/prisma/*.db
+
+# Local document storage (Phase 5)
+backend/storage/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+
+# Vite
+frontend/.vite/
